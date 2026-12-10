@@ -18,7 +18,7 @@ import {
 	QUOTA_POLL_INTERVAL_MS,
 	STATUS_KEY,
 } from "./lib/constants.js";
-import { asText, maskEmail, validateAlias } from "./lib/credentials.js";
+import { asText, maskEmail, sanitizeErrorMessage, validateAlias } from "./lib/credentials.js";
 import { BASE_PROVIDER_SYMBOL, createManagedProvider } from "./lib/managed-provider.js";
 import { getProcessAccountRuntime } from "./lib/process-state.js";
 import {
@@ -27,6 +27,17 @@ import {
 	formatQuotaStatusBar,
 	formatRemainingTime,
 } from "./lib/quota.js";
+import { createAccountsOverlay } from "./lib/ui/accounts-overlay.js";
+import { parseKey } from "./lib/ui/format.js";
+import { LoginCardController } from "./lib/ui/login-card.js";
+import { StatusWidgetController } from "./lib/ui/status-widget.js";
+import { WaitBannerController } from "./lib/ui/wait-banner.js";
+
+const WAIT_WIDGET_KEY = "pi-accounts-wait";
+
+function isRichTui(ctx) {
+	return ctx?.mode === "tui" && typeof ctx?.ui?.custom === "function";
+}
 
 export function resolvePiAgentDir(env = process.env, home = homedir()) {
 	const configured = asText(env.PI_CODING_AGENT_DIR);
@@ -125,25 +136,34 @@ function formatAuthEvent(event) {
 	return [event.message];
 }
 
-function createLoginInteraction(ctx, controller) {
+function createLoginInteraction(ctx, controller, loginCard, state = {}) {
 	return {
 		signal: controller.signal,
 		async prompt(prompt) {
-			if (prompt.type === "select") {
-				const labels = prompt.options.map((option) =>
-					option.description ? `${option.label} — ${option.description}` : option.label,
-				);
-				const selected = await ctx.ui.select(prompt.message, labels, { signal: prompt.signal });
-				if (selected === undefined) throw new Error("Login cancelled");
-				const index = labels.indexOf(selected);
-				if (index < 0) throw new Error("Login returned an unknown selection");
-				return prompt.options[index].id;
+			state.inPrompt = true;
+			try {
+				if (prompt.type === "select") {
+					const labels = prompt.options.map((option) =>
+						option.description ? `${option.label} — ${option.description}` : option.label,
+					);
+					const selected = await ctx.ui.select(prompt.message, labels, { signal: prompt.signal });
+					if (selected === undefined) throw new Error("Login cancelled");
+					const index = labels.indexOf(selected);
+					if (index < 0) throw new Error("Login returned an unknown selection");
+					return prompt.options[index].id;
+				}
+				const entered = await ctx.ui.input(prompt.message, prompt.placeholder, { signal: prompt.signal });
+				if (entered === undefined) throw new Error("Login cancelled");
+				return entered;
+			} finally {
+				state.inPrompt = false;
 			}
-			const entered = await ctx.ui.input(prompt.message, prompt.placeholder, { signal: prompt.signal });
-			if (entered === undefined) throw new Error("Login cancelled");
-			return entered;
 		},
 		notify(event) {
+			if (loginCard) {
+				loginCard.setEvent(event);
+				return;
+			}
 			const lines = formatAuthEvent(event).filter(Boolean);
 			ctx.ui.setWidget(LOGIN_WIDGET_KEY, lines, { placement: "aboveEditor" });
 		},
@@ -186,7 +206,35 @@ export function createPiAccountsExtension(options = {}) {
 		let apiRateLimits;
 		let resetCreditInFlight = false;
 		let sessionController;
+		let statusWidget;
+		let statusWidgetMounted = false;
+		let waitBanner;
+		let lastActiveAlias;
+		let activeRefreshCount = 0;
 		const now = () => options.now?.() ?? Date.now();
+
+		function beginRefreshAnimation() {
+			activeRefreshCount++;
+			statusWidget?.setRefreshing(true);
+		}
+
+		function endRefreshAnimation() {
+			activeRefreshCount = Math.max(0, activeRefreshCount - 1);
+			if (activeRefreshCount === 0) statusWidget?.setRefreshing(false);
+		}
+
+		function disposeRichUi(ctx) {
+			activeRefreshCount = 0;
+			statusWidget?.dispose();
+			statusWidget = undefined;
+			statusWidgetMounted = false;
+			waitBanner?.dispose();
+			waitBanner = undefined;
+			lastActiveAlias = undefined;
+			if (ctx?.hasUI !== false) {
+				ctx?.ui?.setWidget?.(WAIT_WIDGET_KEY, undefined);
+			}
+		}
 
 		const manager =
 			options.manager ??
@@ -213,8 +261,29 @@ export function createPiAccountsExtension(options = {}) {
 			const signal = sessionController?.signal;
 			try {
 				if (shuttingDown || signal?.aborted || ctx.hasUI === false) return undefined;
-				const text = formatAccountStatus(await manager.getView(), now());
+				const view = await manager.getView();
 				if (shuttingDown || signal?.aborted) return undefined;
+				if (isRichTui(ctx)) {
+					if (!statusWidget) {
+						statusWidget = new StatusWidgetController({ now });
+					}
+					const nextActive = activeAccount(view)?.alias;
+					if (lastActiveAlias && nextActive && lastActiveAlias !== nextActive) {
+						statusWidget.notifySwitch(lastActiveAlias, nextActive);
+					}
+					lastActiveAlias = nextActive;
+					statusWidget.setView(view);
+					if (!statusWidgetMounted) {
+						const controller = statusWidget;
+						ctx.ui.setWidget(STATUS_KEY, (tui, theme) => controller.createComponent(tui, theme), {
+							placement: "belowEditor",
+						});
+						ctx.ui.setStatus(STATUS_KEY, undefined);
+						statusWidgetMounted = true;
+					}
+					return undefined;
+				}
+				const text = formatAccountStatus(view, now());
 				if (ctx.mode === "tui") {
 					ctx.ui.setWidget(STATUS_KEY, [text], { placement: "belowEditor" });
 					ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -223,10 +292,7 @@ export function createPiAccountsExtension(options = {}) {
 				}
 				return undefined;
 			} catch (error) {
-				return (
-					asText(error instanceof Error ? error.message : String(error))?.slice(0, 200) ??
-					"unknown account status error"
-				);
+				return asText(sanitizeErrorMessage(error))?.slice(0, 200) ?? "unknown account status error";
 			}
 		}
 
@@ -234,13 +300,15 @@ export function createPiAccountsExtension(options = {}) {
 			const signal = sessionController?.signal;
 			if (shuttingDown || signal?.aborted || !currentContext) return;
 			const selectionSignal = manager.selection?.signal;
+			beginRefreshAnimation();
 			void manager.refreshAll({ force: false, signal }).then(() => {
 				if (shuttingDown || signal?.aborted || !currentContext) return;
 				return updateAccountStatus(currentContext);
 			}).catch((error) => {
 				if (shuttingDown || signal?.aborted || !currentContext || (selectionSignal?.aborted && error?.name === "AbortError")) return;
-				const message = error instanceof Error ? error.message : String(error);
-				notify(currentContext, `Codex quota refresh failed: ${message}`, "warning");
+				notify(currentContext, `Codex quota refresh failed: ${sanitizeErrorMessage(error)}`, "warning");
+			}).finally(() => {
+				endRefreshAnimation();
 			});
 		}
 
@@ -314,19 +382,47 @@ export function createPiAccountsExtension(options = {}) {
 			const oauth = baseProvider?.auth?.oauth;
 			if (!oauth) throw new Error("OpenAI Codex OAuth is unavailable; run /reload and try again");
 			const controller = new AbortController();
+			const onSessionAbort = () => controller.abort(new Error("Session closed"));
+			sessionController?.signal?.addEventListener("abort", onSessionAbort, { once: true });
+			const promptState = { inPrompt: false };
+			let unsubscribeInput;
+			let loginCard;
 			try {
-				ctx.ui.setWidget(LOGIN_WIDGET_KEY, ["Starting ChatGPT Codex login…"], {
-					placement: "aboveEditor",
-				});
-				const credential = await oauth.login(createLoginInteraction(ctx, controller));
+				if (typeof ctx.ui?.onTerminalInput === "function") {
+					unsubscribeInput = ctx.ui.onTerminalInput((data) => {
+						if (promptState.inPrompt) return undefined;
+						const key = parseKey(data);
+						if (key.name === "escape" || key.name === "ctrl+c") {
+							controller.abort(new Error("Login cancelled"));
+							return { consume: true };
+						}
+						return undefined;
+					});
+				}
+				if (isRichTui(ctx)) {
+					loginCard = new LoginCardController({ alias });
+					const card = loginCard;
+					ctx.ui.setWidget(LOGIN_WIDGET_KEY, (tui, theme) => card.createComponent(tui, theme), {
+						placement: "aboveEditor",
+					});
+				} else {
+					ctx.ui.setWidget(LOGIN_WIDGET_KEY, ["Starting ChatGPT Codex login…"], {
+						placement: "aboveEditor",
+					});
+				}
+				const credential = await oauth.login(createLoginInteraction(ctx, controller, loginCard, promptState));
 				const account = await manager.addCredential(credential, alias);
 				await refreshModelRegistry(ctx);
-				await manager.refreshAll({ force: true }).catch(() => undefined);
+				beginRefreshAnimation();
+				await manager.refreshAll({ force: true }).catch(() => undefined).finally(() => endRefreshAnimation());
 				await updateAccountStatus(ctx);
 				const selected = (await manager.getView()).active === account.alias;
 				notify(ctx, `Added${selected ? " and selected" : ""} Codex account "${account.alias}".`);
 			} finally {
+				sessionController?.signal?.removeEventListener("abort", onSessionAbort);
+				unsubscribeInput?.();
 				controller.abort();
+				loginCard?.dispose();
 				ctx.ui.setWidget(LOGIN_WIDGET_KEY, undefined);
 			}
 		}
@@ -380,7 +476,10 @@ export function createPiAccountsExtension(options = {}) {
 					notify(ctx, "Reset credit consumption cancelled.");
 					return;
 				}
-				const result = await manager.consumeResetCredit(account.alias, { signal: ctx.signal });
+				const result = await manager.consumeResetCredit(account.alias, {
+					signal: ctx.signal,
+					expectedAccountId: account.accountId,
+				});
 				if (!result.consumed) {
 					notify(
 						ctx,
@@ -467,13 +566,121 @@ export function createPiAccountsExtension(options = {}) {
 			}
 		}
 
+		async function showRichAccountOverlay(ctx) {
+			let selectedAlias;
+			while (true) {
+				const initialView = await manager.getView();
+				const result = await ctx.ui.custom(
+					(tui, theme, _keybindings, done) =>
+						createAccountsOverlay({
+							tui,
+							theme,
+							done,
+							initialView,
+							initialSelectedAlias: selectedAlias,
+							now,
+							actions: {
+								getView: () => manager.getView(),
+								refreshAccount: (alias, refreshOptions) =>
+									manager.refreshAccount(alias, {
+										...refreshOptions,
+										throwOnError: false,
+									}),
+								onUpdated: () => updateAccountStatus(ctx),
+								use: async (alias) => {
+									const account = await manager.use(alias);
+									await refreshModelRegistry(ctx);
+									await updateAccountStatus(ctx);
+									return account;
+								},
+								chooseAuto: async () => {
+									const account = await manager.chooseAuto();
+									const refreshedView = await manager.getView();
+									await Promise.all(
+										refreshedView.accounts.map((candidate) =>
+											manager.refreshAccount(candidate.alias, {
+												force: false,
+												includeResetCreditDetails: true,
+												throwOnError: false,
+											}),
+										),
+									);
+									await refreshModelRegistry(ctx);
+									await updateAccountStatus(ctx);
+									return account;
+								},
+								isResetCreditInFlight: () => resetCreditInFlight,
+								onNotify: (message, type) => notify(ctx, message, type),
+								consumeResetCredit: async (alias, consumeOptions = {}) => {
+									if (resetCreditInFlight) {
+										throw new Error("A reset credit consumption is already in progress.");
+									}
+									resetCreditInFlight = true;
+									try {
+										const outcome = await manager.consumeResetCredit(alias, {
+											signal: ctx.signal,
+											expectedAccountId: consumeOptions.expectedAccountId,
+										});
+										await updateAccountStatus(ctx);
+										return outcome;
+									} finally {
+										resetCreditInFlight = false;
+									}
+								},
+								remove: async (alias, removeOptions = {}) => {
+									const removed = await manager.remove(alias, {
+										expectedAccountId: removeOptions.expectedAccountId,
+									});
+									await refreshModelRegistry(ctx);
+									await updateAccountStatus(ctx);
+									return removed;
+								},
+							},
+						}),
+					{
+						overlay: true,
+						overlayOptions: {
+							anchor: "center",
+							width: "80%",
+							minWidth: 52,
+							maxHeight: "85%",
+						},
+					},
+				);
+				if (!result || result.action === "close") return;
+				try {
+					if (result.action === "rename" && result.alias) {
+						selectedAlias = result.alias;
+						const value = await ctx.ui.input("Rename Codex account", result.alias);
+						if (value !== undefined && value.trim() !== "" && value !== result.alias) {
+							const renamed = await renameAccount(ctx, result.alias, value);
+							selectedAlias = renamed.alias;
+						}
+						continue;
+					}
+					if (result.action === "add") {
+						const value = await ctx.ui.input("Add Codex account", "optional alias");
+						if (value !== undefined) await addAccount(ctx, asText(value));
+						continue;
+					}
+					if (result.action === "import") {
+						const value = await ctx.ui.input("Import current Codex login", "optional alias");
+						if (value !== undefined) {
+							const account = await manager.importCurrent(asText(value), { makeActive: true });
+							await updateAccountStatus(ctx);
+							selectedAlias = account.alias;
+							const selected = (await manager.getView()).active === account.alias;
+							notify(ctx, `Imported${selected ? " and selected" : ""} Codex account "${account.alias}".`);
+						}
+					}
+				} catch (error) {
+					notify(ctx, sanitizeErrorMessage(error), "error");
+				}
+			}
+		}
+
 		async function showAccountTui(ctx) {
 			if (ctx.hasUI === false) throw new Error("The account manager requires TUI or RPC UI");
-			const refreshLabel = "Refresh all quotas";
-			const autoLabel = "Auto-select an available account";
-			const addLabel = "Add another Codex login";
-			const importLabel = "Import Pi's current Codex login";
-			const closeLabel = "Close";
 			const initialView = await manager.getView();
 			const accountsToRefresh = initialView.accounts.filter(
 				(account) =>
@@ -481,17 +688,31 @@ export function createPiAccountsExtension(options = {}) {
 					(account.quota.resetCredits > 0 && account.quota.resetCreditExpiries === undefined),
 			);
 			if (accountsToRefresh.length > 0) {
-				await Promise.all(
-					accountsToRefresh.map((account) =>
-						manager.refreshAccount(account.alias, {
-							force: false,
-							includeResetCreditDetails: true,
-							throwOnError: false,
-						}),
-					),
-				);
+				beginRefreshAnimation();
+				try {
+					await Promise.all(
+						accountsToRefresh.map((account) =>
+							manager.refreshAccount(account.alias, {
+								force: false,
+								includeResetCreditDetails: true,
+								throwOnError: false,
+							}),
+						),
+					);
+				} finally {
+					endRefreshAnimation();
+				}
 				await updateAccountStatus(ctx);
 			}
+			if (isRichTui(ctx)) {
+				await showRichAccountOverlay(ctx);
+				return;
+			}
+			const refreshLabel = "Refresh all quotas";
+			const autoLabel = "Auto-select an available account";
+			const addLabel = "Add another Codex login";
+			const importLabel = "Import Pi's current Codex login";
+			const closeLabel = "Close";
 			while (true) {
 				const view = await manager.getView();
 				const orderedAccounts = [...view.accounts].sort(
@@ -552,7 +773,7 @@ export function createPiAccountsExtension(options = {}) {
 						notify(ctx, `Imported${selected ? " and selected" : ""} Codex account "${account.alias}".`);
 					}
 				} catch (error) {
-					notify(ctx, error instanceof Error ? error.message : String(error), "error");
+					notify(ctx, sanitizeErrorMessage(error), "error");
 				}
 			}
 		}
@@ -623,8 +844,7 @@ export function createPiAccountsExtension(options = {}) {
 						throw new Error(`Unknown /accounts subcommand: ${parsed.subcommand}\n${commandHelp()}`);
 				}
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				notify(ctx, message, "error");
+				notify(ctx, sanitizeErrorMessage(error), "error");
 			}
 		}
 
@@ -668,6 +888,7 @@ export function createPiAccountsExtension(options = {}) {
 
 		pi.on("session_start", async (_event, ctx) => {
 			sessionController?.abort();
+			disposeRichUi(ctx);
 			const controller = new AbortController();
 			sessionController = controller;
 			shuttingDown = false;
@@ -689,7 +910,26 @@ export function createPiAccountsExtension(options = {}) {
 					signal: controller.signal,
 					onWait: (plan) => {
 						if (shuttingDown || controller.signal.aborted || !currentContext || currentContext.hasUI === false) return;
-						currentContext.ui.setStatus("pi-accounts-wait", plan
+						if (isRichTui(currentContext)) {
+							if (plan) {
+								if (!waitBanner) {
+									waitBanner = new WaitBannerController({ now });
+									const banner = waitBanner;
+									currentContext.ui.setWidget(WAIT_WIDGET_KEY, (tui, theme) => banner.createComponent(tui, theme), {
+										placement: "aboveEditor",
+									});
+								}
+								waitBanner.setPlan(plan);
+								currentContext.ui.setStatus(WAIT_WIDGET_KEY, undefined);
+							} else {
+								waitBanner?.dispose();
+								waitBanner = undefined;
+								currentContext.ui.setWidget(WAIT_WIDGET_KEY, undefined);
+								currentContext.ui.setStatus(WAIT_WIDGET_KEY, undefined);
+							}
+							return;
+						}
+						currentContext.ui.setStatus(WAIT_WIDGET_KEY, plan
 							? `Codex waiting: ${plan.alias} · ${formatRemainingTime(plan.until - now())} · ${plan.knownReset ? "expected reset" : "next quota check"} ${new Date(plan.until).toLocaleString()} · Esc to cancel`
 							: undefined);
 					},
@@ -751,8 +991,9 @@ export function createPiAccountsExtension(options = {}) {
 			apiRateLimits = undefined;
 			if (pollTimer) clearInterval(pollTimer);
 			pollTimer = undefined;
+			disposeRichUi(ctx);
 			if (ctx.hasUI !== false) {
-				ctx.ui.setStatus("pi-accounts-wait", undefined);
+				ctx.ui.setStatus(WAIT_WIDGET_KEY, undefined);
 				ctx.ui.setWidget(LOGIN_WIDGET_KEY, undefined);
 				if (ctx.mode === "tui") ctx.ui.setWidget(STATUS_KEY, undefined);
 				ctx.ui.setStatus(STATUS_KEY, undefined);

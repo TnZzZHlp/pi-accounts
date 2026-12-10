@@ -117,3 +117,19 @@ export function maskEmail(email) {
 	const visible = local.length <= 2 ? local[0] ?? "" : local.slice(0, 2);
 	return `${visible}${"*".repeat(Math.max(1, Math.min(4, local.length - visible.length)))}@${domain}`;
 }
+
+const SENSITIVE_JSON_FIELD_REGEX =
+	/("(?:access_token|refresh_token|id_token|client_secret|authorization|session_token|token)"\s*:\s*")([^"]*)(")/gi;
+const BEARER_TOKEN_REGEX = /\b(Bearer\s+)[A-Za-z0-9._~+/-]{8,}=*/gi;
+const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+export function sanitizeErrorMessage(error) {
+	const raw = error instanceof Error ? error.message : String(error ?? "");
+	const cleaned = raw
+		.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+		.replace(SENSITIVE_JSON_FIELD_REGEX, "$1[redacted]$3")
+		.replace(BEARER_TOKEN_REGEX, "$1[redacted]")
+		.replace(JWT_REGEX, "[redacted-token]")
+		.trim();
+	return cleaned || "Unknown error";
+}

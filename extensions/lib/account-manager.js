@@ -11,6 +11,7 @@ import {
 	getCredentialAccountId,
 	getCredentialEmail,
 	normalizeOAuthCredential,
+	sanitizeErrorMessage,
 	validateAlias,
 } from "./credentials.js";
 import {
@@ -280,11 +281,14 @@ export class AccountManager {
 		});
 	}
 
-	async remove(alias) {
+	async remove(alias, options = {}) {
 		return this._serialized(async () => {
 			const outcome = await this.store.modify((state) => {
 				const account = findAccount(state, alias);
 				if (!account) throw new Error(`Unknown account: ${alias}`);
+				if (options.expectedAccountId && account.accountId !== options.expectedAccountId) {
+					throw new Error(`Account "${alias}" changed before removal; please re-confirm.`);
+				}
 				state.accounts = state.accounts.filter((candidate) => candidate.accountId !== account.accountId);
 				if (state.active && aliasKey(state.active) === aliasKey(account.alias)) {
 					state.active = state.accounts[0]?.alias ?? null;
@@ -470,7 +474,7 @@ export class AccountManager {
 			this.quota.set(key, {
 				snapshot: cached?.snapshot,
 				checkedAt: this.now(),
-				error: error instanceof Error ? error.message : String(error),
+				error: sanitizeErrorMessage(error),
 			});
 			this._emitChange();
 			if (options.throwOnError) throw error;
@@ -673,6 +677,9 @@ export class AccountManager {
 			let state = await this.store.load();
 			let account = findAccount(state, alias);
 			if (!account) throw new Error(`Unknown account: ${alias}`);
+			if (options.expectedAccountId && account.accountId !== options.expectedAccountId) {
+				throw new Error(`Account "${alias}" changed before reset credit consumption; please re-confirm.`);
+			}
 			const snapshot = await this._fetchQuota(account, {
 				force: true,
 				signal: options.signal,
@@ -684,6 +691,9 @@ export class AccountManager {
 			state = await this.store.load();
 			account = findAccount(state, alias);
 			if (!account) throw new Error(`Unknown account: ${alias}`);
+			if (options.expectedAccountId && account.accountId !== options.expectedAccountId) {
+				throw new Error(`Account "${alias}" changed before reset credit consumption; please re-confirm.`);
+			}
 			const credentialAccount = await this._refreshCredential(account, { signal: options.signal });
 			const response = await consumeCodexResetCredit(credentialAccount.credential, {
 				fetchImpl: this.fetchImpl,
@@ -711,7 +721,7 @@ export class AccountManager {
 					consumed: true,
 					refreshed: false,
 					response,
-					refreshError: error instanceof Error ? error.message : String(error),
+					refreshError: sanitizeErrorMessage(error),
 				};
 			}
 		});
