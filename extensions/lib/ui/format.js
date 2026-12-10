@@ -342,8 +342,8 @@ export function renderBoxFooter(innerWidth, style, borderColor = "borderAccent")
 	return style.fg(borderColor, "╰" + "─".repeat(innerWidth) + "╯");
 }
 
-const CSI_ARROW_REGEX = /^\x1b\[1;\d+([ABCD])$/;
-const CSI_U_REGEX = /^\x1b\[(\d+)(?:;(\d+)(?::\d+)?)?u$/;
+const CSI_ARROW_REGEX = /^\x1b\[1;(\d+)(?::(\d+))?([ABCD])$/;
+const CSI_U_REGEX = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+)(?::(\d+))?)?u$/;
 
 export function parseKey(data) {
 	if (!data) return { name: "unknown", raw: data };
@@ -353,21 +353,28 @@ export function parseKey(data) {
 	if (data === "\x1b[D" || data === "\x1bOD") return { name: "left", raw: data };
 	const arrowMatch = CSI_ARROW_REGEX.exec(data);
 	if (arrowMatch) {
+		const eventType = arrowMatch[2] ? Number(arrowMatch[2]) : 1;
+		if (eventType === 3) return { name: "unknown", raw: data };
 		const map = { A: "up", B: "down", C: "right", D: "left" };
-		return { name: map[arrowMatch[1]], raw: data };
+		return { name: map[arrowMatch[3]], raw: data };
 	}
 	const csiU = CSI_U_REGEX.exec(data);
 	if (csiU) {
+		const eventType = csiU[5] ? Number(csiU[5]) : 1;
+		if (eventType === 3) return { name: "unknown", raw: data };
 		const code = Number(csiU[1]);
-		const mod = csiU[2] ? Number(csiU[2]) : 1;
+		const shifted = csiU[2] ? Number(csiU[2]) : undefined;
+		const mod = csiU[4] ? Number(csiU[4]) : 1;
 		const hasCtrl = ((mod - 1) & 4) !== 0;
+		const hasShift = ((mod - 1) & 1) !== 0;
 		if (hasCtrl && (code === 99 || code === 67)) return { name: "ctrl+c", raw: data };
 		if (code === 27) return { name: "escape", raw: data };
 		if (code === 13) return { name: "enter", raw: data };
 		if (code === 9) return { name: "tab", raw: data };
 		if (code === 32) return { name: "space", raw: data };
-		if (!hasCtrl && code >= 33 && code <= 126) {
-			const char = String.fromCharCode(code);
+		const effectiveCode = hasShift && shifted && shifted >= 33 && shifted <= 126 ? shifted : code;
+		if (!hasCtrl && effectiveCode >= 33 && effectiveCode <= 126) {
+			const char = String.fromCharCode(effectiveCode);
 			return { name: char.toLowerCase(), char, raw: data };
 		}
 	}

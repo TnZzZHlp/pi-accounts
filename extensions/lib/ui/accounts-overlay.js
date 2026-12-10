@@ -76,6 +76,7 @@ export function createAccountsOverlay(options) {
 	const {
 		tui,
 		theme,
+		keybindings,
 		done,
 		initialView,
 		actions,
@@ -366,8 +367,21 @@ export function createAccountsOverlay(options) {
 		}
 	}
 
+	function matchesBinding(data, id) {
+		try {
+			return typeof keybindings?.matches === "function" && keybindings.matches(data, id);
+		} catch {
+			return false;
+		}
+	}
+
 	function handleInput(data) {
 		const key = parseKey(data);
+		const isCancel = key.name === "escape" || matchesBinding(data, "tui.select.cancel");
+		const isUp = key.name === "up" || key.name === "k" || matchesBinding(data, "tui.select.up");
+		const isDown = key.name === "down" || key.name === "j" || matchesBinding(data, "tui.select.down");
+		const isConfirm = key.name === "enter" || matchesBinding(data, "tui.select.confirm");
+
 		if (key.name === "ctrl+c") {
 			closeWith({ action: "close" });
 			return;
@@ -378,7 +392,7 @@ export function createAccountsOverlay(options) {
 				void executeConfirmedAction();
 				return;
 			}
-			if (key.name === "n" || key.name === "escape" || key.name === "q") {
+			if (key.name === "n" || isCancel || key.name === "q") {
 				const kind = confirmState.kind;
 				confirmState = undefined;
 				setFeedback(
@@ -389,11 +403,11 @@ export function createAccountsOverlay(options) {
 			return;
 		}
 
-		if (key.name === "escape" || key.name === "q") {
+		if (isCancel || key.name === "q") {
 			closeWith({ action: "close" });
 			return;
 		}
-		if (key.name === "up" || key.name === "k") {
+		if (isUp) {
 			if (accounts.length > 0) {
 				selectedIndex = (selectedIndex - 1 + accounts.length) % accounts.length;
 				ensureVisible();
@@ -401,7 +415,7 @@ export function createAccountsOverlay(options) {
 			}
 			return;
 		}
-		if (key.name === "down" || key.name === "j") {
+		if (isDown) {
 			if (accounts.length > 0) {
 				selectedIndex = (selectedIndex + 1) % accounts.length;
 				ensureVisible();
@@ -409,7 +423,7 @@ export function createAccountsOverlay(options) {
 			}
 			return;
 		}
-		if (key.name === "enter") {
+		if (isConfirm) {
 			void runUseSelected();
 			return;
 		}

@@ -571,10 +571,11 @@ export function createPiAccountsExtension(options = {}) {
 			while (true) {
 				const initialView = await manager.getView();
 				const result = await ctx.ui.custom(
-					(tui, theme, _keybindings, done) =>
+					(tui, theme, keybindings, done) =>
 						createAccountsOverlay({
 							tui,
 							theme,
+							keybindings,
 							done,
 							initialView,
 							initialSelectedAlias: selectedAlias,

@@ -385,6 +385,11 @@ test("sanitizes OAuth tokens from errors and parses Kitty/CSI-u keys", () => {
 	assert.equal(parseKey("\x1b[121u").name, "y");
 	assert.equal(parseKey("\x1b[99;5u").name, "ctrl+c");
 	assert.equal(parseKey("\x1b[1;5A").name, "up");
+	assert.equal(parseKey("\x1b[1;1:1A").name, "up");
+	assert.equal(parseKey("\x1b[1;1:1B").name, "down");
+	assert.equal(parseKey("\x1b[1;1:2B").name, "down");
+	assert.equal(parseKey("\x1b[1;1:3B").name, "unknown");
+	assert.equal(parseKey("\x1b[61:43;2u").name, "+");
 
 	const longUrl = "https://auth.openai.com/oauth/authorize?client_id=abc&redirect_uri=http://localhost:1455/callback&state=very_long_state_value_1234567890";
 	const wrapped = wrapText(longUrl, 36);
